@@ -1265,7 +1265,6 @@ void glDeleteObjectARB(GLhandleARB obj) {
 
 void glDeleteProgram(GLuint program) {
     GL_CALL_LOCK();
-    if (program == currentGLContext->clientState->program) currentGLContext->clientState->program = 0;
     gl_send(currentGLContext->serverRing, REQUEST_CODE_GL_DELETE_PROGRAM, &program, sizeof(GLuint));
     GL_CALL_UNLOCK();
 }
@@ -6464,7 +6463,6 @@ GLboolean glUnmapNamedBufferEXT(GLuint buffer) {
 
 void glUseProgram(GLuint program) {
     GL_CALL_LOCK();
-    currentGLContext->clientState->program = program;
     gl_send(currentGLContext->serverRing, REQUEST_CODE_GL_USE_PROGRAM, &program, sizeof(GLuint));
     GL_CALL_UNLOCK();
 }
