@@ -14,8 +14,8 @@ typedef struct GLBuffer {
     int mapLength;
     int access;
     int usage;
-    short drawStride;
     bool mapped;
+    bool persistent;
 } GLBuffer;
 
 extern GLBuffer* GLBuffer_getBound(GLenum target);
@@ -25,7 +25,8 @@ extern bool GLBuffer_mapMemory(GLBuffer* buffer, int fd, int size);
 extern void GLBuffer_delete(GLuint id);
 extern void GLBuffer_onDestroy(GLClientState* clientState);
 extern void GLBuffer_getParamsv(GLenum target, GLenum pname, GLint* params);
+extern GLuint GLBuffer_getBindingId(GLenum target);
 
-extern void flushMappedPersistentBuffers(GLint first, GLsizei count, const void* indices, GLenum indexType, GLint basevertex);
+extern void flushMappedPersistentBuffers(GLsizei drawCount, const void* indices, GLenum indexType, GLint basevertex);
 
 #endif
