@@ -7307,7 +7307,8 @@ void glVertexAttribPointer(GLuint index, GLint size, GLenum type, GLboolean norm
             if (arrayBuffer->mapped && arrayBuffer->persistent) {
                 vertexAttrib->boundBuffer = arrayBuffer;
                 vertexAttrib->stride = calculateVertexAttribStride(stride, size, type);
-                vertexAttrib->baseOffset = (uint64_t)pointer;
+                vertexAttrib->startOffset = (uint64_t)pointer;
+                vertexAttrib->endOffset = vertexAttrib->startOffset + MIN(4, size) * sizeofGLType(type);
             }
             vertexAttrib->pointer = NULL;
         }

@@ -156,8 +156,8 @@ void flushMappedPersistentBuffers(GLsizei drawCount, const void* indices, GLenum
             if (!clientState->vao->attribs[j].enabled) continue;
             GLVertexAttrib* vertexAttrib = &clientState->vao->attribs[j];
             if (vertexAttrib->boundBuffer == buffer) {
-                GLintptr bufStart = drawStart * vertexAttrib->stride + vertexAttrib->baseOffset;
-                GLintptr bufEnd = drawEnd * vertexAttrib->stride + vertexAttrib->baseOffset + vertexAttrib->stride;
+                GLintptr bufStart = drawStart * vertexAttrib->stride + vertexAttrib->startOffset;
+                GLintptr bufEnd = drawEnd * vertexAttrib->stride + vertexAttrib->endOffset;
                 flushStart = MIN(flushStart, bufStart);
                 flushEnd = MAX(flushEnd, bufEnd);
             }
