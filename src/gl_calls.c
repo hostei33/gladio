@@ -5,11 +5,7 @@
 
 pthread_mutex_t gl_call_mutex = PTHREAD_MUTEX_INITIALIZER;
 
-// The server fills pixel pack buffers (glReadPixels into a buffer object) in the shared mapping
-// while it works through the request queue. Before the client reads one, wait until the server
-// has handled every earlier request. Called with the GL call lock held.
-static void waitForPixelPackBuffer(GLenum target) {
-    if (target != GL_PIXEL_PACK_BUFFER) return;
+static void waitForServer() {
     if (gl_send(currentGLContext->serverRing, REQUEST_CODE_GL_FINISH, NULL, 0)) {
         gl_recv(currentGLContext->clientRing, NULL, &inputBuffer);
     }
@@ -66,7 +62,7 @@ void glArrayElement(GLint i) {
         GLClientState* clientState = currentGLContext->clientState;
 
         for (int j = 0; j < clientState->vao->maxEnabledAttribs; j++) {
-            if (clientState->vao->attribs[j].state && clientState->vao->attribs[j].pointer) {
+            if (clientState->vao->attribs[j].enabled && clientState->vao->attribs[j].pointer) {
                 void* values = clientState->vao->attribs[j].pointer + i * clientState->vao->attribs[j].stride;
                 ArrayBuffer_putBytes(&outputBuffer, values, clientState->vao->attribs[j].stride);
             }
@@ -248,7 +244,7 @@ void glBindMultiTextureEXT(GLenum texunit, GLenum target, GLuint texture) {
 
 void glBindProgramARB(GLenum target, GLuint program) {
     GL_CALL_LOCK();
-    currentGLContext->clientState->arbProgram[indexOfGLTarget(target)] = program;
+    currentGLContext->clientState->needsPrepareVertexAttribsForDraw = true;
     ArrayBuffer_rewind(&outputBuffer);
     ArrayBuffer_putInt(&outputBuffer, target);
     ArrayBuffer_putInt(&outputBuffer, program);
@@ -512,9 +508,9 @@ void glBufferStorage(GLenum target, GLsizeiptr size, const void* data, GLbitfiel
         return;
     }
     
-    if ((flags & GL_MAP_PERSISTENT_BIT) && target != GL_PIXEL_UNPACK_BUFFER) {
-        ArrayList_remove(&currentGLContext->clientState->persistentBuffers, buffer);
-        ArrayList_add(&currentGLContext->clientState->persistentBuffers, buffer);
+    if (flags & GL_MAP_PERSISTENT_BIT) {
+        buffer->persistent = true;
+        ArraySet_put(&currentGLContext->clientState->persistentBuffers, buffer);
     }
 
     buffer->type = target;
@@ -788,7 +784,7 @@ void glColor4f(GLfloat red, GLfloat green, GLfloat blue, GLfloat alpha) {
     GL_CALL_LOCK();
     if (currentGLContext->commandBuffer.begin) {
         ArrayBuffer_putShort(&currentGLContext->commandBuffer.data, REQUEST_CODE_GL_COLOR4F);
-        ArrayBuffer_putFloat4(&currentGLContext->commandBuffer.data, red, green, blue, alpha);        
+        ArrayBuffer_putFloat4(&currentGLContext->commandBuffer.data, red, green, blue, alpha);
     }
     else {    
         ArrayBuffer_rewind(&outputBuffer);
@@ -984,7 +980,7 @@ void glCompressedTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint 
     ArrayBuffer_putInt(&outputBuffer, height);
     ArrayBuffer_putInt(&outputBuffer, format);
     GL_SEND_TEXIMAGE(REQUEST_CODE_GL_COMPRESSED_TEX_SUB_IMAGE2D, format, 0, width, height, 1, data, imageSize);
-    GL_CALL_UNLOCK();    
+    GL_CALL_UNLOCK();
 }
 
 void glCompressedTexSubImage2DARB(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLsizei width, GLsizei height, GLenum format, GLsizei imageSize, const void* data) {
@@ -1269,21 +1265,12 @@ void glDeleteObjectARB(GLhandleARB obj) {
 
 void glDeleteProgram(GLuint program) {
     GL_CALL_LOCK();
-    if (program == currentGLContext->clientState->program) currentGLContext->clientState->program = 0;
     gl_send(currentGLContext->serverRing, REQUEST_CODE_GL_DELETE_PROGRAM, &program, sizeof(GLuint));
     GL_CALL_UNLOCK();
 }
 
 void glDeleteProgramsARB(GLsizei n, const GLuint* programs) {
     GL_CALL_LOCK();
-    for (int i = 0; i < n; i++) {
-        for (int j = 0; j < MAX_ARB_PROGRAM_TARGETS; j++) {
-            if (programs[i] == currentGLContext->clientState->arbProgram[j]) {
-                currentGLContext->clientState->arbProgram[j] = 0;
-                break;
-            }
-        }
-    }
     ArrayBuffer_rewind(&outputBuffer);
     ArrayBuffer_putInt(&outputBuffer, n);
     ArrayBuffer_putBytes(&outputBuffer, programs, n * sizeof(GLuint));
@@ -1413,9 +1400,9 @@ void glDisableClientState(GLenum array) {
     GL_CALL_LOCK();
     GLClientState* clientState = currentGLContext->clientState;
     if (array == GL_TEXTURE_COORD_ARRAY) {
-        GLVertexArrayObject_setAttribState(clientState, TEXCOORD_ARRAY_INDEX + clientState->activeTexCoord, VERTEX_ATTRIB_DISABLED, false);
+        GLVertexArrayObject_setAttribState(clientState, TEXCOORD_ARRAY_INDEX + clientState->activeTexCoord, false);
     }
-    else GLVertexArrayObject_setAttribState(clientState, array, VERTEX_ATTRIB_DISABLED, false);
+    else GLVertexArrayObject_setAttribState(clientState, array, false);
     gl_send(currentGLContext->serverRing, REQUEST_CODE_GL_DISABLE_CLIENT_STATE, &array, sizeof(GLenum));
     GL_CALL_UNLOCK();
 }
@@ -1444,9 +1431,7 @@ void glDisableVertexArrayEXT(GLuint vaobj, GLenum array) {
 
 void glDisableVertexAttribArray(GLuint index) {
     GL_CALL_LOCK();
-    GLClientState* clientState = currentGLContext->clientState;
-    if (clientState->arbProgram[0]) index += GENERIC_VERTEX_ARRAY_INDEX;
-    if (index < VERTEX_ATTRIB_COUNT) GLVertexArrayObject_setAttribState(clientState, index, VERTEX_ATTRIB_DISABLED, false);
+    GLVertexArrayObject_setAttribState(currentGLContext->clientState, GENERIC_VERTEX_ARRAY_INDEX+index, false);
     gl_send(currentGLContext->serverRing, REQUEST_CODE_GL_DISABLE_VERTEX_ATTRIB_ARRAY, &index, sizeof(GLuint));
     GL_CALL_UNLOCK();
 }
@@ -1486,12 +1471,12 @@ void glDispatchComputeIndirect(GLintptr indirect) {
 
 void glDrawArrays(GLenum mode, GLint first, GLsizei count) {
     GL_CALL_LOCK();
-    flushMappedPersistentBuffers(first, count, NULL, GL_NONE, 0);
+    flushMappedPersistentBuffers(count, NULL, GL_NONE, first);
     ArrayBuffer_rewind(&outputBuffer);
     ArrayBuffer_putInt(&outputBuffer, mode);
     ArrayBuffer_putInt(&outputBuffer, first);
     ArrayBuffer_putInt(&outputBuffer, count);
-    writeUnboundVertexArrays(first, count, NULL, GL_NONE, 0);
+    prepareVertexAttribsForDraw(first, count, NULL, GL_NONE, 0);
     gl_send(currentGLContext->serverRing, REQUEST_CODE_GL_DRAW_ARRAYS, outputBuffer.buffer, outputBuffer.size);
     GL_CALL_UNLOCK();
 }
@@ -1502,13 +1487,13 @@ void glDrawArraysEXT(GLenum mode, GLint first, GLsizei count) {
 
 void glDrawArraysInstanced(GLenum mode, GLint first, GLsizei count, GLsizei instancecount) {
     GL_CALL_LOCK();
-    flushMappedPersistentBuffers(first, count, NULL, GL_NONE, 0);
+    flushMappedPersistentBuffers(count, NULL, GL_NONE, first);
     ArrayBuffer_rewind(&outputBuffer);
     ArrayBuffer_putInt(&outputBuffer, mode);
     ArrayBuffer_putInt(&outputBuffer, first);
     ArrayBuffer_putInt(&outputBuffer, count);
     ArrayBuffer_putInt(&outputBuffer, instancecount);
-    writeUnboundVertexArrays(first, count, NULL, GL_NONE, 0);
+    prepareVertexAttribsForDraw(first, count, NULL, GL_NONE, 0);
     gl_send(currentGLContext->serverRing, REQUEST_CODE_GL_DRAW_ARRAYS_INSTANCED, outputBuffer.buffer, outputBuffer.size);
     GL_CALL_UNLOCK();
 }
@@ -1546,25 +1531,25 @@ void glDrawBuffersEXT(GLsizei n, const GLenum* bufs) {
 
 void glDrawElements(GLenum mode, GLsizei count, GLenum type, const void* indices) {
     GL_CALL_LOCK();
-    flushMappedPersistentBuffers(0, count, indices, type, 0);
+    flushMappedPersistentBuffers(count, indices, type, 0);
     ArrayBuffer_rewind(&outputBuffer);
     ArrayBuffer_putInt(&outputBuffer, mode);
     ArrayBuffer_putInt(&outputBuffer, count);
     ArrayBuffer_putInt(&outputBuffer, type);
-    writeUnboundVertexArrays(0, count, indices, type, 0);
+    prepareVertexAttribsForDraw(0, count, indices, type, 0);
     gl_send(currentGLContext->serverRing, REQUEST_CODE_GL_DRAW_ELEMENTS, outputBuffer.buffer, outputBuffer.size);
     GL_CALL_UNLOCK();
 }
 
 void glDrawElementsBaseVertex(GLenum mode, GLsizei count, GLenum type, const void* indices, GLint basevertex) {
     GL_CALL_LOCK();
-    flushMappedPersistentBuffers(0, count, indices, type, basevertex);
+    flushMappedPersistentBuffers(count, indices, type, basevertex);
     ArrayBuffer_rewind(&outputBuffer);
     ArrayBuffer_putInt(&outputBuffer, mode);
     ArrayBuffer_putInt(&outputBuffer, count);
     ArrayBuffer_putInt(&outputBuffer, type);
     ArrayBuffer_putInt(&outputBuffer, basevertex);
-    writeUnboundVertexArrays(0, count, indices, type, basevertex);
+    prepareVertexAttribsForDraw(0, count, indices, type, basevertex);
     gl_send(currentGLContext->serverRing, REQUEST_CODE_GL_DRAW_ELEMENTS_BASE_VERTEX, outputBuffer.buffer, outputBuffer.size);
     GL_CALL_UNLOCK();
 }
@@ -1575,13 +1560,13 @@ void glDrawElementsBaseVertexEXT(GLenum mode, GLsizei count, GLenum type, const 
 
 void glDrawElementsInstanced(GLenum mode, GLsizei count, GLenum type, const void* indices, GLsizei instancecount) {
     GL_CALL_LOCK();
-    flushMappedPersistentBuffers(0, count, indices, type, 0);
+    flushMappedPersistentBuffers(count, indices, type, 0);
     ArrayBuffer_rewind(&outputBuffer);
     ArrayBuffer_putInt(&outputBuffer, mode);
     ArrayBuffer_putInt(&outputBuffer, count);
     ArrayBuffer_putInt(&outputBuffer, type);
     ArrayBuffer_putInt(&outputBuffer, instancecount);
-    writeUnboundVertexArrays(0, count, indices, type, 0);
+    prepareVertexAttribsForDraw(0, count, indices, type, 0);
     gl_send(currentGLContext->serverRing, REQUEST_CODE_GL_DRAW_ELEMENTS_INSTANCED, outputBuffer.buffer, outputBuffer.size);
     GL_CALL_UNLOCK();
 }
@@ -1596,14 +1581,14 @@ void glDrawElementsInstancedEXT(GLenum mode, GLsizei count, GLenum type, const v
 
 void glDrawElementsInstancedBaseVertex(GLenum mode, GLsizei count, GLenum type, const void* indices, GLsizei instancecount, GLint basevertex) {
     GL_CALL_LOCK();
-    flushMappedPersistentBuffers(0, count, indices, type, basevertex);
+    flushMappedPersistentBuffers(count, indices, type, basevertex);
     ArrayBuffer_rewind(&outputBuffer);
     ArrayBuffer_putInt(&outputBuffer, mode);
     ArrayBuffer_putInt(&outputBuffer, count);
     ArrayBuffer_putInt(&outputBuffer, type);
     ArrayBuffer_putInt(&outputBuffer, instancecount);
     ArrayBuffer_putInt(&outputBuffer, basevertex);
-    writeUnboundVertexArrays(0, count, indices, type, basevertex);
+    prepareVertexAttribsForDraw(0, count, indices, type, basevertex);
     gl_send(currentGLContext->serverRing, REQUEST_CODE_GL_DRAW_ELEMENTS_INSTANCED_BASE_VERTEX, outputBuffer.buffer, outputBuffer.size);
     GL_CALL_UNLOCK();
 }
@@ -1625,14 +1610,14 @@ void glDrawPixels(GLsizei width, GLsizei height, GLenum format, GLenum type, con
 
 void glDrawRangeElements(GLenum mode, GLuint start, GLuint end, GLsizei count, GLenum type, const void* indices) {
     GL_CALL_LOCK();
-    flushMappedPersistentBuffers(0, count, indices, type, 0);
+    flushMappedPersistentBuffers(count, indices, type, 0);
     ArrayBuffer_rewind(&outputBuffer);
     ArrayBuffer_putInt(&outputBuffer, mode);
     ArrayBuffer_putInt(&outputBuffer, start);
     ArrayBuffer_putInt(&outputBuffer, end);
     ArrayBuffer_putInt(&outputBuffer, count);
     ArrayBuffer_putInt(&outputBuffer, type);
-    writeUnboundVertexArrays(0, count, indices, type, 0);
+    prepareVertexAttribsForDraw(0, count, indices, type, 0);
     gl_send(currentGLContext->serverRing, REQUEST_CODE_GL_DRAW_RANGE_ELEMENTS, outputBuffer.buffer, outputBuffer.size);
     GL_CALL_UNLOCK();
 }
@@ -1643,7 +1628,7 @@ void glDrawRangeElementsEXT(GLenum mode, GLuint start, GLuint end, GLsizei count
 
 void glDrawRangeElementsBaseVertex(GLenum mode, GLuint start, GLuint end, GLsizei count, GLenum type, const void* indices, GLint basevertex) {
     GL_CALL_LOCK();
-    flushMappedPersistentBuffers(0, count, indices, type, basevertex);
+    flushMappedPersistentBuffers(count, indices, type, basevertex);
     ArrayBuffer_rewind(&outputBuffer);
     ArrayBuffer_putInt(&outputBuffer, mode);
     ArrayBuffer_putInt(&outputBuffer, start);
@@ -1651,7 +1636,7 @@ void glDrawRangeElementsBaseVertex(GLenum mode, GLuint start, GLuint end, GLsize
     ArrayBuffer_putInt(&outputBuffer, count);
     ArrayBuffer_putInt(&outputBuffer, type);
     ArrayBuffer_putInt(&outputBuffer, basevertex);
-    writeUnboundVertexArrays(0, count, indices, type, basevertex);
+    prepareVertexAttribsForDraw(0, count, indices, type, basevertex);
     gl_send(currentGLContext->serverRing, REQUEST_CODE_GL_DRAW_RANGE_ELEMENTS_BASE_VERTEX, outputBuffer.buffer, outputBuffer.size);
     GL_CALL_UNLOCK();
 }
@@ -1687,14 +1672,13 @@ void glEnable(GLenum cap) {
 void glEnableClientState(GLenum array) {
     GL_CALL_LOCK();
     GLClientState* clientState = currentGLContext->clientState;
-    if (!GLBuffer_getBound(GL_ARRAY_BUFFER) || !(clientState->program || clientState->arbProgram[0])) {
-        if (array == GL_TEXTURE_COORD_ARRAY) {
-            GLVertexArrayObject_setAttribState(clientState, TEXCOORD_ARRAY_INDEX + clientState->activeTexCoord, VERTEX_ATTRIB_LEGACY_ENABLED, false);
-        }
-        else GLVertexArrayObject_setAttribState(clientState, array, VERTEX_ATTRIB_LEGACY_ENABLED, false);        
+    clientState->needsPrepareVertexAttribsForDraw = true;
+    if (array == GL_TEXTURE_COORD_ARRAY) {
+        GLVertexArrayObject_setAttribState(clientState, TEXCOORD_ARRAY_INDEX + clientState->activeTexCoord, true);
     }
+    else GLVertexArrayObject_setAttribState(clientState, array, true);
     gl_send(currentGLContext->serverRing, REQUEST_CODE_GL_ENABLE_CLIENT_STATE, &array, sizeof(GLenum));
-    GL_CALL_UNLOCK();    
+    GL_CALL_UNLOCK();
 }
 
 void glEnableClientStateIndexedEXT(GLenum array, GLuint index) {
@@ -1721,7 +1705,7 @@ void glEnableVertexArrayEXT(GLuint vaobj, GLenum array) {
 
 void glEnableVertexAttribArray(GLuint index) {
     GL_CALL_LOCK();
-    if (currentGLContext->clientState->arbProgram[0]) index += GENERIC_VERTEX_ARRAY_INDEX;
+    GLVertexArrayObject_setAttribState(currentGLContext->clientState, GENERIC_VERTEX_ARRAY_INDEX+index, true);
     gl_send(currentGLContext->serverRing, REQUEST_CODE_GL_ENABLE_VERTEX_ATTRIB_ARRAY, &index, sizeof(GLuint));
     GL_CALL_UNLOCK();
 }
@@ -1760,7 +1744,7 @@ void glEnd() {
         if (indexCount > 0) {
             GLClientState* clientState = currentGLContext->clientState;
             for (int i = 0; i < clientState->vao->maxEnabledAttribs; i++) {
-                if (clientState->vao->attribs[i].state && clientState->vao->attribs[i].pointer) {
+                if (clientState->vao->attribs[i].enabled && clientState->vao->attribs[i].pointer) {
                     void* values = clientState->vao->attribs[i].pointer + commandBuffer->minIndex * clientState->vao->attribs[i].stride;
                     ArrayBuffer_putBytes(&outputBuffer, values, indexCount * clientState->vao->attribs[i].stride);
                 }
@@ -1924,11 +1908,6 @@ void glFlush() {
 void glFlushMappedBufferRange(GLenum target, GLintptr offset, GLsizeiptr length) {
     if (target == GL_PIXEL_UNPACK_BUFFER || length == 0) return;
     GL_CALL_LOCK();
-    GLBuffer* buffer = GLBuffer_getBound(target);
-    if (!buffer) {
-        GL_CALL_UNLOCK();
-        return;
-    }    
     ArrayBuffer_rewind(&outputBuffer);
     ArrayBuffer_putInt(&outputBuffer, target);
     ArrayBuffer_putInt(&outputBuffer, offset);
@@ -2381,7 +2360,7 @@ void glGetBufferSubData(GLenum target, GLintptr offset, GLsizeiptr size, void* d
     GL_CALL_LOCK();
     GLBuffer* buffer = GLBuffer_getBound(target);
     if (buffer && buffer->mappedData) {
-        waitForPixelPackBuffer(target);
+        waitForServer();
         memcpy(data, buffer->mappedData + offset, size);
     }
     GL_CALL_UNLOCK();
@@ -2711,11 +2690,20 @@ void glGetNamedRenderbufferParameterivEXT(GLuint renderbuffer, GLenum pname, GLi
 }
 
 void glGetObjectParameterfvARB(GLhandleARB obj, GLenum pname, GLfloat* params) {
-    println(MSG_DEBUG_UNIMPLEMENTED_GLCALL, "glGetObjectParameterfvARB");
+    GLint paramsi;
+    glGetObjectParameterivARB(obj, pname, &paramsi);
+    *params = (GLfloat)paramsi;
 }
 
 void glGetObjectParameterivARB(GLhandleARB obj, GLenum pname, GLint* params) {
-    println(MSG_DEBUG_UNIMPLEMENTED_GLCALL, "glGetObjectParameterivARB");
+    GL_CALL_LOCK();
+    ArrayBuffer_rewind(&outputBuffer);
+    ArrayBuffer_putInt(&outputBuffer, obj);
+    ArrayBuffer_putInt(&outputBuffer, pname);
+    GL_SEND_CHECKED(REQUEST_CODE_GL_GET_OBJECT_PARAMETERIV_ARB, outputBuffer.buffer, outputBuffer.size);
+    GL_RECV_CHECKED();
+    *params = ArrayBuffer_getInt(&inputBuffer);
+    GL_CALL_UNLOCK();
 }
 
 void glGetPixelMapfv(GLenum map, GLfloat* values) {
@@ -3639,7 +3627,7 @@ void* glMapBufferRange(GLenum target, GLintptr offset, GLsizeiptr length, GLbitf
     buffer->mapLength = length;
     buffer->mapped = true;
 
-    waitForPixelPackBuffer(target);
+    waitForServer();
     void* result = buffer->mappedData + offset;
     GL_CALL_UNLOCK();
     return result;
@@ -4098,7 +4086,7 @@ void glMultiTexCoord4f(GLenum target, GLfloat s, GLfloat t, GLfloat r, GLfloat q
     if (currentGLContext->commandBuffer.begin) {
         ArrayBuffer_putShort(&currentGLContext->commandBuffer.data, REQUEST_CODE_GL_MULTI_TEX_COORD4F);
         ArrayBuffer_putInt(&currentGLContext->commandBuffer.data, target);
-        ArrayBuffer_putFloat4(&currentGLContext->commandBuffer.data, s, t, r, q);        
+        ArrayBuffer_putFloat4(&currentGLContext->commandBuffer.data, s, t, r, q);
     }
     else {    
         ArrayBuffer_rewind(&outputBuffer);
@@ -5719,6 +5707,15 @@ void glTexImage1D(GLenum target, GLint level, GLint internalformat, GLsizei widt
 }
 
 void glTexImage2D(GLenum target, GLint level, GLint internalformat, GLsizei width, GLsizei height, GLint border, GLenum format, GLenum type, const void* pixels) {
+    if (target == GL_TEXTURE_2D_ARRAY) {
+        glTexImage3D(target, level, internalformat, width, height, 1, border, format, type, pixels);
+        return;
+    }
+    else if (target == GL_TEXTURE_1D_ARRAY) {
+        glTexImage3D(target, level, internalformat, width, 1, height, border, format, type, pixels);
+        return;
+    }
+
     GL_CALL_LOCK();
     ArrayBuffer_rewind(&outputBuffer);
     ArrayBuffer_putInt(&outputBuffer, target);
@@ -5837,6 +5834,15 @@ void glTexSubImage1DEXT(GLenum target, GLint level, GLint xoffset, GLsizei width
 }
 
 void glTexSubImage2D(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLsizei width, GLsizei height, GLenum format, GLenum type, const void* pixels) {
+    if (target == GL_TEXTURE_2D_ARRAY) {
+        glTexSubImage3D(target, level, xoffset, yoffset, 0, width, height, 1, format, type, pixels);
+        return;
+    }
+    else if (target == GL_TEXTURE_1D_ARRAY) {
+        glTexSubImage3D(target, level, xoffset, 0, yoffset, width, 1, height, format, type, pixels);
+        return;
+    }
+
     GL_CALL_LOCK();
     ArrayBuffer_rewind(&outputBuffer);
     ArrayBuffer_putInt(&outputBuffer, target);
@@ -6457,7 +6463,6 @@ GLboolean glUnmapNamedBufferEXT(GLuint buffer) {
 
 void glUseProgram(GLuint program) {
     GL_CALL_LOCK();
-    currentGLContext->clientState->program = program;
     gl_send(currentGLContext->serverRing, REQUEST_CODE_GL_USE_PROGRAM, &program, sizeof(GLuint));
     GL_CALL_UNLOCK();
 }
@@ -6552,12 +6557,12 @@ void glVertex4f(GLfloat x, GLfloat y, GLfloat z, GLfloat w) {
     GL_CALL_LOCK();
     if (currentGLContext->commandBuffer.begin) {
         ArrayBuffer_putShort(&currentGLContext->commandBuffer.data, REQUEST_CODE_GL_VERTEX4F);
-        ArrayBuffer_putFloat4(&currentGLContext->commandBuffer.data, x, y, z, w);        
+        ArrayBuffer_putFloat4(&currentGLContext->commandBuffer.data, x, y, z, w);
     }
     else {
         ArrayBuffer_rewind(&outputBuffer);
         ArrayBuffer_putFloat4(&outputBuffer, x, y, z, w);
-        gl_send(currentGLContext->serverRing, REQUEST_CODE_GL_VERTEX4F, outputBuffer.buffer, outputBuffer.size);        
+        gl_send(currentGLContext->serverRing, REQUEST_CODE_GL_VERTEX4F, outputBuffer.buffer, outputBuffer.size);
     }
     GL_CALL_UNLOCK();
 }
@@ -7288,19 +7293,25 @@ void glVertexAttribPointer(GLuint index, GLint size, GLenum type, GLboolean norm
     GLClientState* clientState = currentGLContext->clientState;
     GLBuffer* arrayBuffer = GLBuffer_getBound(GL_ARRAY_BUFFER);
     if (index < VERTEX_ATTRIB_COUNT) {
-        if (clientState->arbProgram[0]) index += GENERIC_VERTEX_ARRAY_INDEX;
-        if (!arrayBuffer || size == GL_BGRA) {
-            clientState->vao->attribs[index].stride = stride > 0 ? stride : MIN(4, size) * sizeofGLType(type);
-            clientState->vao->attribs[index].pointer = arrayBuffer ? arrayBuffer->mappedData : pointer;
-            GLVertexArrayObject_setAttribState(clientState, index, VERTEX_ATTRIB_ENABLED, false);
-            if (!arrayBuffer) pointer = (void*)0;
+        GLVertexAttrib* vertexAttrib = &clientState->vao->attribs[GENERIC_VERTEX_ARRAY_INDEX+index];
+        vertexAttrib->boundBuffer = NULL;
+        vertexAttrib->stride = 0;
+
+        if (!arrayBuffer) {
+            clientState->needsPrepareVertexAttribsForDraw = true;
+            vertexAttrib->stride = calculateVertexAttribStride(stride, size, type);
+            vertexAttrib->pointer = pointer;
+            pointer = (void*)0;
         }
-        else GLVertexArrayObject_setAttribState(clientState, index, VERTEX_ATTRIB_DISABLED, true);
-    }
-    
-    if (arrayBuffer && arrayBuffer->mapped) {
-        short drawStride = stride > 0 ? stride : (MIN(4, size) * sizeofGLType(type) + (uint64_t)pointer);
-        arrayBuffer->drawStride = MAX(drawStride, arrayBuffer->drawStride);
+        else {
+            if (arrayBuffer->mapped && arrayBuffer->persistent) {
+                vertexAttrib->boundBuffer = arrayBuffer;
+                vertexAttrib->stride = calculateVertexAttribStride(stride, size, type);
+                vertexAttrib->startOffset = (uint64_t)pointer;
+                vertexAttrib->endOffset = vertexAttrib->startOffset + MIN(4, size) * sizeofGLType(type);
+            }
+            vertexAttrib->pointer = NULL;
+        }
     }
 
     ArrayBuffer_rewind(&outputBuffer);

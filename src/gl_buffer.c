@@ -20,9 +20,9 @@ void GLBuffer_setBound(GLenum target, GLuint id) {
         if (!buffer) {
             buffer = calloc(1, sizeof(GLBuffer));
             buffer->id = id;
-            buffer->type = target;
             SparseArray_put(clientState->buffers, id, buffer);
         }
+        buffer->type = target;
     }
     
     clientState->vao->buffer[indexOfGLTarget(target)] = buffer;
@@ -55,9 +55,9 @@ bool GLBuffer_mapMemory(GLBuffer* buffer, int fd, int size) {
 }
 
 void GLBuffer_delete(GLuint id) {
-    GLBuffer* buffer = SparseArray_get(currentGLContext->clientState->buffers, id);
+    GLClientState* clientState = currentGLContext->clientState;
+    GLBuffer* buffer = SparseArray_get(clientState->buffers, id);
     if (buffer) {
-        GLClientState* clientState = currentGLContext->clientState;
         for (int i = 0; i < clientState->vertexArrays.size; i++) {
             GLVertexArrayObject* vbo = clientState->vertexArrays.entries[i].value;
             for (int j = 0; j < MAX_BUFFER_TARGETS; j++) if (vbo->buffer[j] == buffer) vbo->buffer[j] = NULL;
@@ -65,11 +65,11 @@ void GLBuffer_delete(GLuint id) {
         for (int i = 0; i < MAX_BUFFER_TARGETS; i++) {
             if (clientState->defaultVAO.buffer[i] == buffer) clientState->defaultVAO.buffer[i] = NULL;
         }        
-        
-        ArrayList_remove(&clientState->persistentBuffers, buffer);
+
+        ArraySet_remove(&clientState->persistentBuffers, buffer);
         unmapBuffer(buffer);
         MEMFREE(buffer);
-        SparseArray_remove(currentGLContext->clientState->buffers, id);
+        SparseArray_remove(clientState->buffers, id);
     }
 }
 
@@ -116,24 +116,53 @@ void GLBuffer_getParamsv(GLenum target, GLenum pname, GLint* params) {
     }
 }
 
-void flushMappedPersistentBuffers(GLint first, GLsizei count, const void* indices, GLenum indexType, GLint basevertex) {
-    if (currentGLContext->clientState->persistentBuffers.size == 0) return;
-    
-    if (indexType != GL_NONE) {
-        GLuint range[2];
-        getRangeIndices(indices, count, indexType, basevertex, range);
-        first = range[0];
-        count = (range[1] - range[0]) + 1;
-    }
-    
+GLuint GLBuffer_getBindingId(GLenum target) {
     GLClientState* clientState = currentGLContext->clientState;
-    for (int i = 0; i < clientState->persistentBuffers.size; i++) {
-        GLBuffer* buffer = clientState->persistentBuffers.elements[i];
-        if (buffer->mapped) {
-            int offset = first * buffer->drawStride + buffer->mapOffset;
-            int length = count * buffer->drawStride;
-            
-            glFlushMappedBufferRange(buffer->type, offset, length);
+    GLBuffer* buffer = clientState->vao->buffer[indexOfGLTarget(target)];
+    return buffer ? buffer->id : 0;
+}
+
+void flushMappedPersistentBuffers(GLsizei drawCount, const void* indices, GLenum indexType, GLint basevertex) {
+    if (currentGLContext->clientState->persistentBuffers.size == 0) return;
+
+    int drawStart = basevertex;
+    int drawEnd = drawStart + drawCount - 1;
+    if (indexType != GL_NONE) {
+        GLBuffer* elementArrayBuffer = GLBuffer_getBound(GL_ELEMENT_ARRAY_BUFFER);
+        if (elementArrayBuffer) {
+            if (elementArrayBuffer->persistent) {
+                int length = drawCount * sizeofGLType(indexType);
+                glFlushMappedBufferRange(GL_ELEMENT_ARRAY_BUFFER, (uint64_t)indices, length);
+            }
+
+            indices = elementArrayBuffer->mappedData + (uint64_t)indices;
         }
+
+        GLuint range[2];
+        getDrawIndicesRange(indices, drawCount, indexType, basevertex, range);
+        drawStart = range[0];
+        drawEnd = range[1];
+    }
+
+    GLuint oldBufferId = GLBuffer_getBindingId(GL_ARRAY_BUFFER);
+    GLClientState* clientState = currentGLContext->clientState;
+    for (int i = 0, j; i < clientState->persistentBuffers.size; i++) {
+        GLBuffer* buffer = clientState->persistentBuffers.values[i];
+        GLintptr flushStart = INT32_MAX;
+        GLintptr flushEnd = 0;
+
+        if (buffer->id != oldBufferId) glBindBuffer(GL_ARRAY_BUFFER, buffer->id);
+        for (j = 0; j < clientState->vao->maxEnabledAttribs; j++) {
+            if (!clientState->vao->attribs[j].enabled) continue;
+            GLVertexAttrib* vertexAttrib = &clientState->vao->attribs[j];
+            if (vertexAttrib->boundBuffer == buffer) {
+                GLintptr bufStart = drawStart * vertexAttrib->stride + vertexAttrib->startOffset;
+                GLintptr bufEnd = drawEnd * vertexAttrib->stride + vertexAttrib->endOffset;
+                flushStart = MIN(flushStart, bufStart);
+                flushEnd = MAX(flushEnd, bufEnd);
+            }
+        }
+        if (flushEnd > 0) glFlushMappedBufferRange(GL_ARRAY_BUFFER, flushStart, flushEnd - flushStart);
+        if (buffer->id != oldBufferId) glBindBuffer(GL_ARRAY_BUFFER, oldBufferId);
     }
 }

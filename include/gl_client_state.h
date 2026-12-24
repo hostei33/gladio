@@ -17,6 +17,7 @@ typedef struct GLClientState {
     GLVertexArrayObject* vao;
     SparseArray vertexArrays;
     SparseArray* buffers;
+    bool needsPrepareVertexAttribsForDraw;
 
 #ifdef GL_SERVER
     ShaderProgram* program;
@@ -32,9 +33,7 @@ typedef struct GLClientState {
     SparseArray* framebuffers;
     SparseArray* queries;
 #else
-    ArrayList persistentBuffers;
-    GLuint program;
-    GLuint arbProgram[MAX_ARB_PROGRAM_TARGETS];
+    ArraySet persistentBuffers;
 
     struct {
         short unpackRowLength;
@@ -76,7 +75,7 @@ static inline void GLClientState_destroy(GLClientState* clientState) {
     SparseArray_free(&clientState->vertexArrays, true);
 
 #ifndef GL_SERVER
-    ArrayList_free(&clientState->persistentBuffers, false);
+    ArraySet_free(&clientState->persistentBuffers, false);
 #endif
 
     if (!clientState->usingSharedState) {
@@ -104,28 +103,6 @@ static inline void GLClientState_destroy(GLClientState* clientState) {
         SparseArray_free(clientState->queries, true);
         MEMFREE(clientState->queries);
 #endif
-    }
-}
-
-static inline bool GLClientState_isLegacyEnabledWithProgram(GLClientState* clientState, int arrayIdx) {
-    bool hasBoundProgram = clientState->program || clientState->arbProgram[0];
-    return clientState->vao->attribs[arrayIdx].state == VERTEX_ATTRIB_LEGACY_ENABLED && hasBoundProgram;
-}
-
-static inline int GLClientState_getArrayIndex(GLenum array) {
-    switch (array) {
-        case GL_VERTEX_ARRAY:
-            return POSITION_ARRAY_INDEX;
-        case GL_COLOR_ARRAY:
-            return COLOR_ARRAY_INDEX;
-        case GL_NORMAL_ARRAY:
-            return NORMAL_ARRAY_INDEX;
-        case GL_TEXTURE_COORD_ARRAY:
-            return TEXCOORD_ARRAY_INDEX;
-        case GL_GENERIC_VERTEX_ARRAY:
-            return GENERIC_VERTEX_ARRAY_INDEX;
-        default:
-            return -1;
     }
 }
 
